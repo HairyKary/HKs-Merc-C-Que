@@ -1,5 +1,15 @@
 # HKs Merc-C-Que Regression Testing Checklist
 
+## Automated tests
+
+Run these first. They need Node.js and Edge or Chrome, use a fake Torn API, and never contact Torn:
+
+```bash
+node tests/run-tests.cjs
+```
+
+They do not replace the live desktop and Torn PDA checks below.
+
 ## Environment
 
 - Merc-C-Que version:

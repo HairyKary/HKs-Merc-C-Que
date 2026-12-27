@@ -1,5 +1,32 @@
 # Changelog
 
+## [2.5.15] - Release
+
+### Hit numbers and queue accuracy
+- Missed hits from an earlier chain no longer replace the current chain's hit number or clock
+- A hit number already stuck too high corrects itself on the next chain check
+- Hits waiting for review are kept when a new chain starts
+- Consecutive in-order hits are no longer flagged as out of order in Assisted mode
+- Saving roster edits keeps any queue rotation that happened while editing
+- Dragging a player moves the right person even if a hit rotates the queue mid-drag
+
+### Pending hits
+- An unknown player with several pending hits is added to the queue only once; existing duplicates are merged on load
+- If a player was removed before their hit was confirmed, the hit offers ADD & RECORD instead of being lost
+- UNDO after confirming, ADD / RECORD ALL, or RESET SESSION returns the hits for review
+
+### Interface
+- Detected hits no longer reset unsaved API settings or interrupt typing in the settings tabs
+- Manual mode no longer shows a leftover chain countdown or critical alert
+- API errors now stay visible in the API status box
+
+### API keys
+- Keys that are paused, disabled for inactivity, or lack access now pause automation instead of retrying forever
+- Testing a new key no longer affects automation running on the saved key
+
+### Validation
+- Added automated browser tests covering normal queue behavior and every fix above
+
 ## [2.5.14] - Release
 
 ### Performance / state handling

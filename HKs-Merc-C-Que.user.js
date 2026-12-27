@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HKs Merc-C-Que
 // @namespace    hks-merc-c-que
-// @version      2.5.14
+// @version      2.5.15
 // @description  Torn faction chain queue organizer with unified Desktop and Torn PDA support.
 // @author       HairyKary
 // @license      MIT
@@ -23,7 +23,7 @@
 (async () => {
   'use strict';
 
-  const VERSION = '2.5.14';
+  const VERSION = '2.5.15';
   const SCHEMA_VERSION = 6;
   const STORAGE_KEY = 'hksMercCQue_v2';
   const LEGACY_KEY = 'tornChainQueue_v1';
@@ -53,6 +53,11 @@
   const DANGER_SECONDS = 60;
   const CRITICAL_SECONDS = 30;
   const CHAIN_CLOCK_SAFETY_SECONDS = 3;
+  const CHAIN_WINDOW_MS = 300000;
+  const CHAIN_LAG_GUARD_MS = 60000;
+  // Key problems that retrying cannot fix: empty, wrong, no faction access,
+  // disabled for inactivity, access level too low, paused by its owner.
+  const KEY_ERROR_CODES = [1, 2, 7, 13, 16, 18];
   const TORN_CLOCK_SYNC_INTERVAL_MS = 60000;
   const DEFAULT_WAIT_WARNING_SECONDS = 240;
   const DEFAULT_HIT_TEMPO_SECONDS = 120;
@@ -160,6 +165,10 @@
 
   let history = [];
   let rosterDraft = null;
+  let rosterEditorBase = [];
+  let rosterRenderDeferred = false;
+  let apiFormDirty = false;
+  let apiTestNote = '';
   let apiKeyDraft = '';
   let saveTimer = null;
   let saveTimerSync = false;
@@ -189,6 +198,7 @@
   let tornClockSyncedAt = 0;
   let tornClockSyncInFlight = false;
   let chainDeadlineTornMs = 0;
+  let chainRaisedByAttack = { to: 0, at: 0 };
   const TAB_ID = (() => {
     try { if (crypto?.randomUUID) return crypto.randomUUID(); } catch {}
     return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -383,6 +393,8 @@
   }
 
   function remainingChainSeconds() {
+    // Manual mode does not poll, so any chain clock left over from the API is stale.
+    if (state.api.mode === 'manual') return null;
     const current = Number(state.api.chainCurrent);
     const timeout = Number(state.api.chainTimeout);
     if (!Number.isFinite(current) || current < 10 || !Number.isFinite(timeout) || timeout <= 0) {
@@ -420,6 +432,18 @@
     };
   }
 
+  // Older versions could add the same player twice; merge those rows on load.
+  function mergeDuplicateParticipants(roster) {
+    const byName = new Map();
+    for (const participant of roster) {
+      const key = participant.name.toLowerCase();
+      const existing = byName.get(key);
+      if (existing) existing.hits += participant.hits;
+      else byName.set(key, participant);
+    }
+    return [...byName.values()];
+  }
+
   function normalizeApi(api = {}) {
     return {
       ...clone(DEFAULT_STATE.api),
@@ -430,7 +454,7 @@
       processedAttackIds: Array.isArray(api?.processedAttackIds)
         ? api.processedAttackIds.map(String).slice(0, MAX_PROCESSED) : [],
       pendingHits: Array.isArray(api?.pendingHits)
-        ? api.pendingHits.slice(0, MAX_PENDING) : [],
+        ? api.pendingHits.slice(0, MAX_PENDING * 2) : [], // Undo may briefly exceed the cap.
       consecutiveFailures: Math.max(0, Number(api?.consecutiveFailures) || 0),
       backoffUntil: Math.max(0, Number(api?.backoffUntil) || 0),
       chainTimeoutObservedAt: Math.max(0, Number(api?.chainTimeoutObservedAt) || 0)
@@ -460,7 +484,7 @@
   function migrateState(saved = {}) {
     const next = { ...clone(DEFAULT_STATE), ...saved };
     next.schemaVersion = SCHEMA_VERSION;
-    next.roster = Array.isArray(saved.roster) ? saved.roster.map(normalizeParticipant) : [];
+    next.roster = Array.isArray(saved.roster) ? mergeDuplicateParticipants(saved.roster.map(normalizeParticipant)) : [];
     next.api = normalizeApi(saved.api);
     next.ledger = normalizeLedger(saved.ledger);
     next.ui = { ...clone(DEFAULT_STATE.ui), ...(saved.ui || {}) };
@@ -859,7 +883,7 @@
     return !!getEffectiveApiKey();
   }
 
-  function pushHistory(reason = 'queue change', meta = {}, { captureLedger = false } = {}) {
+  function pushHistory(reason = 'queue change', meta = {}, { captureLedger = false, pendingHits = [] } = {}) {
     const entry = {
       reason,
       meta: clone(meta),
@@ -867,8 +891,24 @@
       manualNextHit: state.manualNextHit
     };
     if (captureLedger) entry.ledger = clone(state.ledger);
+    if (pendingHits.length) entry.pendingHits = clone(pendingHits);
     history.push(entry);
     if (history.length > MAX_HISTORY) history.shift();
+  }
+
+  function comparePendingHits(a, b) {
+    return (Number(a.ended) - Number(b.ended)) ||
+      (Number(a.chain) - Number(b.chain)) ||
+      String(a.id).localeCompare(String(b.id));
+  }
+
+  // Undoing a confirmation or reset puts its hits back up for review.
+  function restorePendingHits(events) {
+    if (!Array.isArray(events) || !events.length) return;
+    const waiting = new Set(state.api.pendingHits.map(event => String(event.id)));
+    const restored = events.filter(event => !waiting.has(String(event.id)));
+    state.api.pendingHits = [...restored, ...state.api.pendingHits].sort(comparePendingHits);
+    restored.forEach(event => updateLedgerAction(event.id, 'pending'));
   }
 
   function undo() {
@@ -898,8 +938,9 @@
         });
       }
     }
+    restorePendingHits(previous.pendingHits);
     saveNow();
-    refresh({ roster: true, settings: true });
+    refresh({ roster: true, pending: true, settings: true });
     toast(`Undid: ${previous.reason}.`);
   }
 
@@ -1017,8 +1058,45 @@
     });
   }
 
+  // The queue may rotate while the roster is being edited. Combine the edit with
+  // those changes instead of putting everyone back where they were.
+  function mergeRosterEdit(edited, base, live) {
+    const key = name => name.toLowerCase();
+    const editedKeys = edited.map(key);
+    const baseKeys = base.map(key);
+    const liveKeys = live.map(key);
+    const spelling = new Map([...live, ...edited].map(name => [key(name), name]));
+    const removedLive = new Set(baseKeys.filter(k => !liveKeys.includes(k)));
+    const keptInEdit = editedKeys.filter(k => baseKeys.includes(k));
+    const reordered = keptInEdit.join('\n') !== baseKeys.filter(k => editedKeys.includes(k)).join('\n');
+    let result;
+
+    if (reordered) {
+      // Use the edited order, then send whoever rotated meanwhile to the back.
+      const shared = liveKeys.filter(k => baseKeys.includes(k));
+      let split = 1;
+      while (split < shared.length && baseKeys.indexOf(shared[split]) > baseKeys.indexOf(shared[split - 1])) split += 1;
+      const rotated = shared.slice(split).filter(k => editedKeys.includes(k));
+      const order = editedKeys.filter(k => !removedLive.has(k));
+      const addedLive = liveKeys.filter(k => !baseKeys.includes(k) && !order.includes(k));
+      result = [...order.filter(k => !rotated.includes(k)), ...addedLive, ...rotated];
+    } else {
+      result = liveKeys.filter(k => editedKeys.includes(k) || !baseKeys.includes(k));
+      const isNew = k => !baseKeys.includes(k) && !liveKeys.includes(k);
+      let tail = editedKeys.length;
+      while (tail > 0 && isNew(editedKeys[tail - 1])) tail -= 1;
+      let insertAt = 0;
+      editedKeys.slice(0, tail).forEach(k => {
+        if (isNew(k)) result.splice(insertAt++, 0, k);
+        else if (result.includes(k)) insertAt = result.indexOf(k) + 1;
+      });
+      result.push(...editedKeys.slice(tail));
+    }
+    return result.map(k => spelling.get(k));
+  }
+
   function replaceRosterFromText(text) {
-    const names = parseRosterText(text);
+    const names = mergeRosterEdit(parseRosterText(text), rosterEditorBase, state.roster.map(p => p.name));
     const old = new Map(state.roster.map(p => [p.name.toLowerCase(), p]));
     pushHistory('save roster');
     state.roster = names.map(name => {
@@ -1050,7 +1128,9 @@
 
   function resetSession() {
     if (!confirm('Reset player hit counts, manual hit number, API pending notices, and set everyone READY? Roster order will stay the same.')) return;
-    pushHistory('reset session', {}, { captureLedger: true });
+    pushHistory('reset session', {}, {
+      captureLedger: true, pendingHits: state.api.pendingHits
+    });
     state.roster.forEach(p => { p.hits = 0; p.status = 'ready'; });
     state.manualNextHit = 1;
     state.api.pendingHits = [];
@@ -1312,7 +1392,8 @@
     state.api.lastSuccessfulSync = Date.now();
     state.api.consecutiveFailures = 0;
     state.api.backoffUntil = 0;
-    state.api.lastError = '';
+    // One endpoint succeeding does not fix the key problem that paused automation.
+    if (!state.api.paused) state.api.lastError = '';
   }
 
   function applyBackoff(error) {
@@ -1326,7 +1407,7 @@
 
   function handleApiError(error) {
     const message = error?.message || String(error);
-    if ([1, 2, 7].includes(Number(error?.apiCode))) {
+    if (KEY_ERROR_CODES.includes(Number(error?.apiCode))) {
       state.api.paused = true;
       state.api.lastError = message;
       state.api.status = `${message} — automation paused`;
@@ -1363,18 +1444,28 @@
     const id = attackId(attack);
     const attacker = String(attack.attacker.name);
     const chain = Number(attack.chain);
-    const current = readyParticipants()[0]?.name || '';
+    // Auto advances immediately; Assisted hits may still be waiting for confirmation.
+    const current = state.api.mode === 'auto'
+      ? readyParticipants()[0]?.name || '' : projectedCurrentName();
     const index = findParticipantIndex(attacker);
     const expected = !!current && current.toLowerCase() === attacker.toLowerCase();
     const kind = index < 0 ? 'unknown' : expected ? 'expected' : 'outoforder';
-    state.api.chainCurrent = Math.max(Number(state.api.chainCurrent) || 0, chain);
-    state.manualNextHit = state.api.chainCurrent + 1;
+    const attackEndedMs = toEpochMs(attack.ended);
+    // A chain dies 5 minutes after its last hit, so an older hit may belong to a
+    // previous chain. Leave the live number and clock to Torn's chain data then.
+    const isRecent = !attackEndedMs || tornNowMs() - attackEndedMs <= CHAIN_WINDOW_MS;
+    if (isRecent) {
+      if (chain > (Number(state.api.chainCurrent) || 0)) {
+        state.api.chainCurrent = chain;
+        chainRaisedByAttack = { to: chain, at: Date.now() };
+      }
+      state.manualNextHit = state.api.chainCurrent + 1;
+    }
     state.api.lastHit = {
       attacker, chain, ended: Number(attack.ended) || 0, result: attack.result || ''
     };
-    const attackEndedMs = toEpochMs(attack.ended);
-    if (chain >= 10 && tornClockSyncedAt && attackEndedMs > 0) {
-      chainDeadlineTornMs = attackEndedMs + 300000;
+    if (isRecent && chain >= 10 && tornClockSyncedAt && attackEndedMs > 0) {
+      chainDeadlineTornMs = attackEndedMs + CHAIN_WINDOW_MS;
     }
     const event = {
       id, attacker, chain, ended: Number(attack.ended) || 0,
@@ -1412,7 +1503,7 @@
   }
 
   async function pollAttacks({ forceBaseline = false, reconciliation = false } = {}) {
-    if (!isApiLeader() || attackInFlight || !hasApiKey()) return;
+    if (!isApiLeader() || attackInFlight || !automationActive()) return;
     if (inBackoff()) return;
     attackInFlight = true;
     state.api.lastAttackPoll = Date.now();
@@ -1461,7 +1552,7 @@
         if (result) changed = true;
       }
 
-      if (!fresh.length) state.api.status = 'Connected — watching new faction hits';
+      if (!fresh.length && !state.api.paused) state.api.status = 'Connected — watching new faction hits';
       if (reconciliation && !state.api.paused) {
         state.api.reconciliationNote = fresh.length
           ? `Reconciled ${fresh.length} new attack${fresh.length === 1 ? '' : 's'} after resume.`
@@ -1490,7 +1581,7 @@
   }
 
   async function pollChain({ reconciliation = false } = {}) {
-    if (!isApiLeader() || chainInFlight || !hasApiKey()) return;
+    if (!isApiLeader() || chainInFlight || !automationActive()) return;
     if (inBackoff()) return;
     chainInFlight = true;
     state.api.lastChainPoll = Date.now();
@@ -1523,14 +1614,18 @@
         const newId = chain.id ?? null;
         const newChain = previousId != null && newId != null && String(previousId) !== String(newId);
         if (newChain) {
-          state.api.pendingHits = [];
           state.api.status = 'New chain detected — reconciling attack feed';
-          state.api.reconciliationNote = 'New chain detected; retained processed attack IDs for safe reconciliation.';
+          state.api.reconciliationNote = state.api.pendingHits.length
+            ? 'New chain detected; hits waiting for review were kept.'
+            : 'New chain detected; retained processed attack IDs for safe reconciliation.';
           dangerAlertedForHit = null;
           criticalAlertedForHit = null;
         }
         const sameChain = previousId != null && newId != null && String(previousId) === String(newId);
-        const acceptedCurrent = sameChain && Number.isFinite(previousCurrent)
+        // Torn's chain data can briefly lag behind a hit we have just seen.
+        const maybeLagging = chainRaisedByAttack.to === previousCurrent
+          && Date.now() - chainRaisedByAttack.at < CHAIN_LAG_GUARD_MS;
+        const acceptedCurrent = sameChain && maybeLagging && Number.isFinite(previousCurrent)
           && previousCurrent >= 10 && newCurrent >= 10 && newCurrent < previousCurrent
           ? previousCurrent : newCurrent;
         state.api.chainId = newId;
@@ -1594,7 +1689,10 @@
   }
 
   async function testApiConnection() {
-    const key = String(apiKeyDraft || getEffectiveApiKey()).trim();
+    // An unsaved key is only being tried out; it must not affect running automation.
+    const draftKey = PDA_INJECTED_KEY ? '' : apiKeyDraft.trim();
+    const key = draftKey || getEffectiveApiKey();
+    apiTestNote = '';
     if (!key) return toast(IS_PDA ? 'Torn PDA did not inject an API key.' : 'Enter or save an API key first.');
     setApiUiText('Testing API…');
     try {
@@ -1602,6 +1700,11 @@
       const chain = chainData?.chain;
       const attacks = Array.isArray(attackData?.attacks) ? attackData.attacks : [];
       const current = chain ? Number(chain.current) || 0 : 0;
+      if (draftKey) {
+        apiTestNote = 'New key works — press SAVE SETTINGS to use it.';
+        updateApiStatusBox();
+        return toast(apiTestNote);
+      }
       state.api.paused = false;
       state.api.lastError = '';
       state.api.status = `API OK — chain ${current}; attack feed accessible (${attacks.length} returned)`;
@@ -1610,6 +1713,11 @@
       refresh({ settings: true });
       toast(`API connection successful (${platformLabel()}).`);
     } catch (error) {
+      if (draftKey) {
+        apiTestNote = `New key failed: ${error?.message || 'API test failed.'} The saved key was not changed.`;
+        updateApiStatusBox();
+        return toast(apiTestNote);
+      }
       handleApiError(error);
       toast(error?.message || 'API test failed.');
     }
@@ -1621,6 +1729,8 @@
     if (newKey && !PDA_INJECTED_KEY) {
       setApiKey(newKey);
       apiKeyDraft = '';
+      apiTestNote = '';
+      state.api.lastError = '';
       resetApiWatch();
     }
     const modeElement = document.querySelector('#hkmcq-api-mode');
@@ -1696,20 +1806,41 @@
     reconcileAfterResume('manual resume');
   }
 
+  // The queue may have changed since the hit was detected, so judge it as it is now.
+  function pendingHitKind(event) {
+    if (findParticipantIndex(event.attacker) < 0) return 'unknown';
+    const current = readyParticipants()[0]?.name || '';
+    return current.toLowerCase() === String(event.attacker).toLowerCase() ? 'expected' : 'outoforder';
+  }
+
+  // Who will be UP once the hits already waiting for review are confirmed.
+  function projectedCurrentName() {
+    const names = readyParticipants().map(p => p.name.toLowerCase());
+    for (const event of state.api.pendingHits) {
+      const name = String(event.attacker).toLowerCase();
+      const index = names.indexOf(name);
+      if (index >= 0) names.push(...names.splice(index, 1));
+      else if (findParticipantIndex(name) < 0) names.push(name);
+    }
+    const index = names.length ? findParticipantIndex(names[0]) : -1;
+    return index >= 0 ? state.roster[index].name : names[0] || '';
+  }
+
   function confirmPendingHit(addUnknown = false) {
     const event = state.api.pendingHits[0];
     if (!event) return;
-    if (event.kind === 'unknown' && !addUnknown) return;
+    const kind = pendingHitKind(event);
+    if (kind === 'unknown' && !addUnknown) return refresh({ pending: true });
     pushHistory(`confirm hit #${event.chain} by ${event.attacker}`, {
       attackId: event.id, attacker: event.attacker, chain: event.chain,
-      kind: event.kind, expected: event.kind === 'expected', mode: state.api.mode
-    });
-    if (event.kind === 'unknown') {
+      kind, expected: kind === 'expected', mode: state.api.mode
+    }, { pendingHits: [event] });
+    if (kind === 'unknown') {
       state.roster.push({ name: event.attacker, status: 'ready', hits: 1 });
-      updateLedgerAction(event.id, 'added-and-recorded');
+      updateLedgerAction(event.id, 'added-and-recorded', { undone: false });
     } else {
       rotateParticipant(event.attacker, { recordHit: true, saveHistory: false });
-      updateLedgerAction(event.id, 'recorded');
+      updateLedgerAction(event.id, 'recorded', { undone: false });
     }
     state.api.pendingHits.shift();
     state.api.status = `Recorded ${event.attacker} at hit #${event.chain}`;
@@ -1732,14 +1863,10 @@
     if (!count) return;
     if (!confirm(`Record all ${count} pending hits? Unknown players will be added to the queue.`)) return;
 
-    const pending = [...state.api.pendingHits].sort((a, b) =>
-      (Number(a.ended) - Number(b.ended)) ||
-      (Number(a.chain) - Number(b.chain)) ||
-      String(a.id).localeCompare(String(b.id))
-    );
+    const pending = [...state.api.pendingHits].sort(comparePendingHits);
     pushHistory(`record all ${count} pending hits`, {
       ledgerIds: pending.map(event => String(event.id))
-    });
+    }, { pendingHits: pending });
 
     let added = 0;
     for (const event of pending) {
@@ -1747,10 +1874,10 @@
       if (index < 0) {
         state.roster.push({ name: event.attacker, status: 'ready', hits: 1 });
         added += 1;
-        updateLedgerAction(event.id, 'added-and-recorded');
+        updateLedgerAction(event.id, 'added-and-recorded', { undone: false });
       } else {
         rotateParticipant(event.attacker, { recordHit: true, saveHistory: false });
-        updateLedgerAction(event.id, 'recorded');
+        updateLedgerAction(event.id, 'recorded', { undone: false });
       }
     }
 
@@ -2024,7 +2151,7 @@
     return state.roster.map((participant, index) => {
       const assigned = participant.status === 'ready' ? base + readyOffset++ : null;
       return `
-        <div class="row" data-index="${index}">
+        <div class="row" data-index="${index}" data-name="${escapeHtml(participant.name)}">
           <div class="handle" data-drag-index="${index}" title="Drag to reorder">☰</div>
           <div class="name" title="${escapeHtml(participant.name)}">${escapeHtml(participant.name)}${assigned != null ? `<span class="assigned">#${assigned}</span>` : ''}</div>
           <div class="phits">${participant.hits}</div>
@@ -2071,19 +2198,21 @@
   function pendingHtml() {
     const pending = state.api.pendingHits[0];
     if (!pending) return '';
+    const kind = pendingHitKind(pending);
+    const expectedPlayer = readyParticipants()[0]?.name || '—';
     const count = state.api.pendingHits.length;
-    const title = pending.kind === 'expected' ? 'HIT DETECTED' : pending.kind === 'unknown' ? 'UNQUEUED HIT DETECTED' : 'OUT-OF-ORDER HIT';
+    const title = kind === 'expected' ? 'HIT DETECTED' : kind === 'unknown' ? 'UNQUEUED HIT DETECTED' : 'OUT-OF-ORDER HIT';
     let text = `<strong>${escapeHtml(pending.attacker)}</strong> completed HIT #${pending.chain}.`;
-    if (pending.kind === 'outoforder') text += `<br>Expected next: <strong>${escapeHtml(pending.expectedPlayer)}</strong>.`;
-    if (pending.kind === 'unknown') text += '<br>This player is not currently in Merc-C-Que.';
+    if (kind === 'outoforder') text += `<br>Expected next: <strong>${escapeHtml(expectedPlayer)}</strong>.`;
+    if (kind === 'unknown') text += '<br>This player is not currently in Merc-C-Que.';
     if (count > 1) text += `<br>${count - 1} additional detected hit${count - 1 === 1 ? '' : 's'} waiting.`;
-    const confirmLabel = pending.kind === 'unknown' ? 'ADD & RECORD' : pending.kind === 'expected' ? 'CONFIRM / ADVANCE' : 'RECORD HIT';
+    const confirmLabel = kind === 'unknown' ? 'ADD & RECORD' : kind === 'expected' ? 'CONFIRM / ADVANCE' : 'RECORD HIT';
     return `
       <div class="pending">
         <div class="pendingTitle">⚠ ${title}</div>
         <div class="pendingText">${text}</div>
         <div class="pendingBtns">
-          <button data-action="confirmPending" data-add-unknown="${pending.kind === 'unknown' ? '1' : '0'}">${confirmLabel}</button>
+          <button data-action="confirmPending" data-add-unknown="${kind === 'unknown' ? '1' : '0'}">${confirmLabel}</button>
           <button data-action="ignorePending">IGNORE</button>
         </div>
         ${count > 1 ? `<div class="pendingBulk"><button data-action="recordAllPending">ADD / RECORD ALL (${count})</button><button data-action="ignoreAllPending">IGNORE ALL (${count})</button></div>` : ''}
@@ -2110,6 +2239,7 @@
   }
 
   function rosterSettingsHtml() {
+    if (rosterDraft == null) rosterEditorBase = state.roster.map(p => p.name);
     return `
       <div class="sectionTitle">Roster setup</div>
       <textarea id="hkmcq-roster-editor" placeholder="HairyKary&#10;AngelValoel&#10;Gooey99">${escapeHtml(rosterDraft ?? state.roster.map(p => p.name).join('\n'))}</textarea>
@@ -2128,8 +2258,6 @@
   function apiSettingsHtml() {
     const hasKey = hasApiKey();
     const pdaKey = !!PDA_INJECTED_KEY;
-    const sync = state.api.lastSuccessfulSync ? formatAgo(state.api.lastSuccessfulSync) : '—';
-    const backoff = Math.max(0, Math.ceil((Number(state.api.backoffUntil || 0) - Date.now()) / 1000));
     return `
       <div class="sectionTitle">API automation</div>
       <div class="settingsGrid">
@@ -2151,15 +2279,7 @@
       <div class="miniRow"><button data-action="saveApi">SAVE SETTINGS</button><button data-action="testApi">TEST API</button></div>
       <div class="miniRow"><button data-action="clearApi" ${pdaKey ? 'disabled' : ''}>REMOVE SAVED KEY</button><button data-action="resumeApi" ${state.api.paused ? '' : 'disabled'}>RESUME API</button></div>
       <div id="hkmcq-api-status" class="apiStatusBox">
-        Platform: <strong>${platformLabel()}</strong><br>
-        Key: <strong>${pdaKey ? 'Torn PDA injected' : hasKey ? 'Saved' : 'Not saved'}</strong><br>
-        Status: ${escapeHtml(state.api.status || '—')}
-        ${state.api.lastError ? `<br><span style="color:#c66">${escapeHtml(state.api.lastError)}</span>` : ''}<br>
-        Tab API role: <strong>${tabApiRole()}</strong><br>
-        Current chain: ${state.api.chainCurrent ?? '—'} | Next hit: ${nextHitNumber()}<br>
-        Chain clock: ${formatCountdown(remainingChainSeconds())} | Last good sync: ${sync}
-        ${backoff > 0 ? `<br>API backoff: ${backoff}s` : ''}
-        ${state.api.reconciliationNote ? `<br>Reconciliation: ${escapeHtml(state.api.reconciliationNote)}` : ''}
+        ${apiStatusHtml()}
       </div>
       <div class="help">Merc-C-Que speeds up polling when the chain is under ${DANGER_SECONDS}s, slows down while hidden/inactive, retries temporary failures, and reconciles missed hits after the browser or Torn PDA resumes.</div>`;
   }
@@ -2181,6 +2301,7 @@
   }
 
   function settingsContentHtml() {
+    apiFormDirty = false;
     switch (state.settingsTab) {
       case 'message': return messageSettingsHtml();
       case 'api': return apiSettingsHtml();
@@ -2281,9 +2402,17 @@
     panel.style.right = 'auto';
   }
 
-  function renderSettings() {
+  function isEditingSettings(shellSlot) {
+    const active = document.activeElement;
+    return apiFormDirty || (state.settingsTab === 'roster' && rosterDraft != null) ||
+      (shellSlot.contains(active) && active.matches('input, textarea, select'));
+  }
+
+  function renderSettings({ background = false } = {}) {
     const shellSlot = document.getElementById('hkmcq-settings-shell-slot');
     if (!shellSlot) return;
+    // A hit or status change must not wipe what someone is typing or choosing.
+    if (background && isEditingSettings(shellSlot)) return;
     shellSlot.innerHTML = settingsShellHtml();
   }
 
@@ -2323,9 +2452,11 @@
     if (preview) preview.textContent = buildMessage();
     if (options.roster) {
       const roster = panel.querySelector('#hkmcq-roster');
-      if (roster) roster.innerHTML = rosterRowsHtml();
+      // Replacing the rows mid-drag would drop the one being held.
+      if (rosterDrag) rosterRenderDeferred = true;
+      else if (roster) roster.innerHTML = rosterRowsHtml();
     }
-    if (options.settings) renderSettings();
+    if (options.settings) renderSettings({ background: true });
     updateApiStatusBox();
     requestAnimationFrame(adjustPanelViewport);
   }
@@ -2346,20 +2477,31 @@
     }
   }
 
+  function apiStatusHtml(roleOverride = null) {
+    const last = state.api.lastHit ? `${state.api.lastHit.attacker} at #${state.api.lastHit.chain}` : '—';
+    const backoff = Math.max(0, Math.ceil((Number(state.api.backoffUntil || 0) - Date.now()) / 1000));
+    return [
+      `Platform: <strong>${platformLabel()}</strong>`,
+      `Key: <strong>${PDA_INJECTED_KEY ? 'Torn PDA injected' : hasApiKey() ? 'Saved' : 'Not saved'}</strong>`,
+      apiTestNote && `<strong>${escapeHtml(apiTestNote)}</strong>`,
+      `Status: ${escapeHtml(state.api.status || '—')}`,
+      state.api.lastError && `<span style="color:#c66">${escapeHtml(state.api.lastError)}</span>`,
+      `Tab API role: <strong>${roleOverride || tabApiRole()}</strong>`,
+      `Current chain: ${state.api.chainCurrent ?? '—'} | Next hit: ${nextHitNumber()}`,
+      `Chain clock: ${formatCountdown(remainingChainSeconds())}`,
+      `Last detected: ${escapeHtml(last)}`,
+      `Last good sync: ${state.api.lastSuccessfulSync ? formatAgo(state.api.lastSuccessfulSync) : '—'}`,
+      backoff > 0 && `API backoff: ${backoff}s`,
+      state.api.reconciliationNote && `Reconciliation: ${escapeHtml(state.api.reconciliationNote)}`
+    ].filter(Boolean).join('<br>');
+  }
+
   function updateApiStatusBox(roleOverride = null) {
     const box = document.querySelector('#hkmcq-api-status');
     if (!box) return;
-    const last = state.api.lastHit ? `${state.api.lastHit.attacker} at #${state.api.lastHit.chain}` : '—';
-    const apiRole = roleOverride || tabApiRole();
-    box.innerHTML =
-      `Platform: <strong>${platformLabel()}</strong>` +
-      `<br>Key: <strong>${PDA_INJECTED_KEY ? 'Torn PDA injected' : hasApiKey() ? 'Saved' : 'Not saved'}</strong>` +
-      `<br>Status: ${escapeHtml(state.api.status || '—')}` +
-      `<br>Tab API role: <strong>${apiRole}</strong>` +
-      `<br>Current chain: ${state.api.chainCurrent ?? '—'} | Next hit: ${nextHitNumber()}` +
-      `<br>Chain clock: ${formatCountdown(remainingChainSeconds())}` +
-      `<br>Last detected: ${escapeHtml(last)}` +
-      `<br>Last good sync: ${state.api.lastSuccessfulSync ? formatAgo(state.api.lastSuccessfulSync) : '—'}`;
+    box.innerHTML = apiStatusHtml(roleOverride);
+    const resume = document.querySelector(`#${PANEL_ID} [data-action="resumeApi"]`);
+    if (resume) resume.disabled = !state.api.paused;
   }
 
   function setApiUiText(text) {
@@ -2544,6 +2686,7 @@
       rosterDraft = target.value;
       return;
     }
+    if (state.settingsTab === 'api' && target.closest('#hkmcq-settings-content')) apiFormDirty = true;
     if (target.matches('#hkmcq-api-key')) apiKeyDraft = target.value;
   }
 
@@ -2557,8 +2700,8 @@
       if (!row) return;
       rosterDrag = {
         pointerId: event.pointerId,
-        fromIndex: Number(handle.dataset.dragIndex),
-        targetIndex: Number(handle.dataset.dragIndex)
+        name: row.dataset.name,
+        targetName: row.dataset.name
       };
       row.classList.add('dragging');
       try { handle.setPointerCapture(event.pointerId); } catch {}
@@ -2611,6 +2754,14 @@
     document.querySelectorAll(`#${PANEL_ID} .row.dragging, #${PANEL_ID} .row.dragover`).forEach(element => element.classList.remove('dragging', 'dragover'));
   }
 
+  function endRosterDrag() {
+    rosterDrag = null;
+    clearRosterDragClasses();
+    if (!rosterRenderDeferred) return;
+    rosterRenderDeferred = false;
+    refresh({ roster: true });
+  }
+
   function applyPointerMove(point) {
     if (!point) return;
     const { pointerId, clientX, clientY } = point;
@@ -2634,7 +2785,7 @@
       document.querySelectorAll(`#${PANEL_ID} .row.dragover`).forEach(element => element.classList.remove('dragover'));
       if (target) {
         target.classList.add('dragover');
-        rosterDrag.targetIndex = Number(target.dataset.index);
+        rosterDrag.targetName = target.dataset.name;
       }
     }
   }
@@ -2682,11 +2833,10 @@
       launcherDrag = null;
     }
     if (rosterDrag && event.pointerId === rosterDrag.pointerId) {
-      const from = rosterDrag.fromIndex;
-      const to = rosterDrag.targetIndex;
-      rosterDrag = null;
-      clearRosterDragClasses();
-      if (Number.isFinite(from) && Number.isFinite(to) && from !== to) moveParticipant(from, to);
+      const { name, targetName } = rosterDrag;
+      endRosterDrag();
+      // Look both up by name: a hit may have rotated the queue during the drag.
+      if (name !== targetName) moveParticipant(findParticipantIndex(name), findParticipantIndex(targetName));
     }
   });
 
@@ -2696,8 +2846,7 @@
     pendingPointerMove = null;
     panelDrag = null;
     launcherDrag = null;
-    rosterDrag = null;
-    clearRosterDragClasses();
+    endRosterDrag();
   });
 
   window.addEventListener('resize', () => {
